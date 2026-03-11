@@ -104,14 +104,29 @@ impl<N: Network> Cache<N> {
 }
 
 impl<N: Network> Cache<N> {
+    /// Returns the number of recent outbound events for the given peer.
+    pub fn num_outbound_events(&self, peer_ip: SocketAddr, interval_in_secs: i64) -> usize {
+        Self::retain_and_count(&self.seen_outbound_events, peer_ip, interval_in_secs)
+    }
+
     /// Inserts a new timestamp for the given peer, returning the number of recent events.
     pub fn insert_outbound_event(&self, peer_ip: SocketAddr, interval_in_secs: i64) -> usize {
         Self::retain_and_insert(&self.seen_outbound_events, peer_ip, interval_in_secs)
     }
 
+    /// Returns the number of recent outbound certificate events for the given peer.
+    pub fn num_outbound_certificates(&self, peer_ip: SocketAddr, interval_in_secs: i64) -> usize {
+        Self::retain_and_count(&self.seen_outbound_certificates, peer_ip, interval_in_secs)
+    }
+
     /// Inserts a new timestamp for the given peer, returning the number of recent events.
     pub fn insert_outbound_certificate(&self, peer_ip: SocketAddr, interval_in_secs: i64) -> usize {
         Self::retain_and_insert(&self.seen_outbound_certificates, peer_ip, interval_in_secs)
+    }
+
+    /// Returns the number of recent outbound transmission events for the given peer.
+    pub fn num_outbound_transmissions(&self, peer_ip: SocketAddr, interval_in_secs: i64) -> usize {
+        Self::retain_and_count(&self.seen_outbound_transmissions, peer_ip, interval_in_secs)
     }
 
     /// Inserts a new timestamp for the given peer, returning the number of recent events.
@@ -162,6 +177,23 @@ impl<N: Network> Cache<N> {
 }
 
 impl<N: Network> Cache<N> {
+    /// Retains recent entries and returns the number of recent entries for the given key.
+    fn retain_and_count<K: Copy + Clone + PartialEq + Eq + Hash>(
+        map: &RwLock<BTreeMap<i64, HashMap<K, u32>>>,
+        key: K,
+        interval_in_secs: i64,
+    ) -> usize {
+        // Fetch the current timestamp.
+        let now = OffsetDateTime::now_utc().unix_timestamp();
+        // Calculate the cutoff time for the entries to retain.
+        let cutoff = now.saturating_sub(interval_in_secs);
+
+        // Get the write lock so we can also clear expired entries.
+        let mut map_write = map.write();
+        Self::retain_recent_entries(&mut map_write, cutoff);
+        Self::count_entries(&map_write, &key)
+    }
+
     /// Insert a new timestamp for the given key, returning the number of recent entries.
     fn retain_and_insert<K: Copy + Clone + PartialEq + Eq + Hash>(
         map: &RwLock<BTreeMap<i64, HashMap<K, u32>>>,
@@ -177,28 +209,26 @@ impl<N: Network> Cache<N> {
         *map_write.entry(now).or_default().entry(key).or_default() += 1;
         // Calculate the cutoff time for the entries to retain.
         let cutoff = now.saturating_sub(interval_in_secs);
-        // Obtain the oldest timestamp from the map; it's guaranteed to exist at this point.
-        let (oldest, _) = map_write.first_key_value().unwrap();
-        // Track the number of cache hits of the key.
-        let mut cache_hits = 0;
-        // If the oldest timestamp is above the cutoff value, all the entries can be retained.
+        Self::retain_recent_entries(&mut map_write, cutoff);
+        Self::count_entries(&map_write, &key)
+    }
+
+    /// Retains only recent timestamp entries in the map.
+    fn retain_recent_entries<K>(map: &mut BTreeMap<i64, HashMap<K, u32>>, cutoff: i64) {
+        let Some((oldest, _)) = map.first_key_value() else {
+            return;
+        };
         if cutoff <= *oldest {
-            for cache_keys in map_write.values() {
-                cache_hits += *cache_keys.get(&key).unwrap_or(&0);
-            }
-        } else {
-            // Extract the subtree after interval (i.e. non-expired entries)
-            let retained = map_write.split_off(&cutoff);
-            // Clear all the expired entries.
-            map_write.clear();
-            // Reinsert the entries into map and sum the frequency of recent requests for `key` while looping.
-            for (time, cache_keys) in retained {
-                cache_hits += *cache_keys.get(&key).unwrap_or(&0);
-                map_write.insert(time, cache_keys);
-            }
+            return;
         }
-        // Return the frequency.
-        cache_hits as usize
+
+        // Extract the subtree after interval (i.e. non-expired entries).
+        *map = map.split_off(&cutoff);
+    }
+
+    /// Returns the number of retained entries for the given key.
+    fn count_entries<K: Eq + Hash>(map: &BTreeMap<i64, HashMap<K, u32>>, key: &K) -> usize {
+        map.values().map(|cache_keys| *cache_keys.get(key).unwrap_or(&0) as usize).sum()
     }
 
     /// Increments the key's counter in the map, returning the updated counter.
@@ -332,6 +362,20 @@ mod tests {
        outbound_event,
        outbound_certificate,
        outbound_transmission
+    }
+
+    #[test]
+    fn test_num_outbound_events_does_not_insert() {
+        let cache = Cache::<CurrentNetwork>::default();
+        let input = Input::input();
+
+        assert_eq!(cache.num_outbound_events(input, INTERVAL_IN_SECS), 0);
+        assert!(cache.seen_outbound_events.read().is_empty());
+
+        assert_eq!(cache.insert_outbound_event(input, INTERVAL_IN_SECS), 1);
+        assert_eq!(cache.num_outbound_events(input, INTERVAL_IN_SECS), 1);
+        assert_eq!(cache.num_outbound_events(input, INTERVAL_IN_SECS), 1);
+        assert_eq!(cache.seen_outbound_events.read().len(), 1);
     }
 
     #[test]

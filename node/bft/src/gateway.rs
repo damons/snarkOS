@@ -16,48 +16,24 @@
 #[cfg(feature = "telemetry")]
 use crate::helpers::Telemetry;
 use crate::{
-    CONTEXT,
-    MAX_BATCH_DELAY_IN_MS,
-    MEMORY_POOL_PORT,
-    Worker,
+    CONTEXT, MAX_BATCH_DELAY_IN_MS, MEMORY_POOL_PORT, Worker,
     events::{Disconnect as DisconnectEvent, DisconnectReason, EventCodec, PrimaryPing},
     helpers::{Cache, PrimarySender, Storage, SyncSender, WorkerSender, assign_to_worker},
     spawn_blocking,
 };
 use snarkos_account::Account;
 use snarkos_node_bft_events::{
-    BlockRequest,
-    BlockResponse,
-    CertificateRequest,
-    CertificateResponse,
-    ChallengeRequest,
-    ChallengeResponse,
-    DataBlocks,
-    Event,
-    EventTrait,
-    TransmissionRequest,
-    TransmissionResponse,
-    ValidatorsRequest,
-    ValidatorsResponse,
+    BlockRequest, BlockResponse, CertificateRequest, CertificateResponse, ChallengeRequest, ChallengeResponse,
+    DataBlocks, Event, EventTrait, TransmissionRequest, TransmissionResponse, ValidatorsRequest, ValidatorsResponse,
 };
 use snarkos_node_bft_ledger_service::LedgerService;
 use snarkos_node_network::{
-    ConnectionMode,
-    NodeType,
-    Peer,
-    PeerPoolHandling,
-    Resolver,
-    bootstrap_peers,
-    get_repo_commit_hash,
+    ConnectionMode, NodeType, Peer, PeerPoolHandling, Resolver, bootstrap_peers, get_repo_commit_hash,
     log_repo_sha_comparison,
 };
 use snarkos_node_sync::{InsertBlockResponseError, MAX_BLOCKS_BEHIND, communication_service::CommunicationService};
 use snarkos_node_tcp::{
-    Config,
-    Connection,
-    ConnectionSide,
-    P2P,
-    Tcp,
+    Config, Connection, ConnectionSide, P2P, Tcp,
     protocols::{Disconnect, Handshake, OnConnect, Reading, Writing},
 };
 use snarkos_utilities::NodeDataDir;
@@ -320,6 +296,17 @@ impl<N: Network> Gateway<N> {
     /// The maximum number of duplicates for any particular request.
     fn max_cache_duplicates(&self) -> usize {
         self.max_committee_size().pow(2)
+    }
+
+    /// Waits until the recent count falls below the given rate limit.
+    async fn wait_until_below_rate_limit<F>(&self, mut recent_count: F, limit: usize)
+    where
+        F: FnMut() -> usize,
+    {
+        while recent_count() >= limit {
+            // Sleep for a short period of time to allow the cache to clear.
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
     }
 }
 
@@ -1150,41 +1137,48 @@ impl<N: Network> Transport<N> for Gateway<N> {
     /// without waiting for the actual delivery; instead, the caller is provided with a [`oneshot::Receiver`]
     /// which can be used to determine when and whether the event has been delivered.
     async fn send(&self, peer_ip: SocketAddr, event: Event<N>) -> Option<oneshot::Receiver<io::Result<()>>> {
-        macro_rules! send {
-            ($self:ident, $cache_map:ident, $interval:expr, $freq:ident) => {{
-                // Rate limit the number of certificate requests sent to the peer.
-                while $self.cache.$cache_map(peer_ip, $interval) > $self.$freq() {
-                    // Sleep for a short period of time to allow the cache to clear.
-                    tokio::time::sleep(Duration::from_millis(10)).await;
-                }
-                // Send the event to the peer.
-                $self.send_inner(peer_ip, event)
-            }};
-        }
-
-        // Increment the cache for certificate, transmission and block events.
         match event {
             Event::CertificateRequest(_) | Event::CertificateResponse(_) => {
-                // Update the outbound event cache. This is necessary to ensure we don't under count the outbound events.
+                self.wait_until_below_rate_limit(
+                    || self.cache.num_outbound_certificates(peer_ip, CACHE_REQUESTS_INTERVAL),
+                    self.max_cache_certificates(),
+                )
+                .await;
+                // Update the outbound caches once we have a slot reserved.
                 self.cache.insert_outbound_event(peer_ip, CACHE_EVENTS_INTERVAL);
-                // Send the event to the peer.
-                send!(self, insert_outbound_certificate, CACHE_REQUESTS_INTERVAL, max_cache_certificates)
+                self.cache.insert_outbound_certificate(peer_ip, CACHE_REQUESTS_INTERVAL);
+                self.send_inner(peer_ip, event)
             }
             Event::TransmissionRequest(_) | Event::TransmissionResponse(_) => {
-                // Update the outbound event cache. This is necessary to ensure we don't under count the outbound events.
+                self.wait_until_below_rate_limit(
+                    || self.cache.num_outbound_transmissions(peer_ip, CACHE_REQUESTS_INTERVAL),
+                    self.max_cache_transmissions(),
+                )
+                .await;
+                // Update the outbound caches once we have a slot reserved.
                 self.cache.insert_outbound_event(peer_ip, CACHE_EVENTS_INTERVAL);
-                // Send the event to the peer.
-                send!(self, insert_outbound_transmission, CACHE_REQUESTS_INTERVAL, max_cache_transmissions)
+                self.cache.insert_outbound_transmission(peer_ip, CACHE_REQUESTS_INTERVAL);
+                self.send_inner(peer_ip, event)
             }
             Event::BlockRequest(request) => {
+                self.wait_until_below_rate_limit(
+                    || self.cache.num_outbound_events(peer_ip, CACHE_EVENTS_INTERVAL),
+                    self.max_cache_events(),
+                )
+                .await;
                 // Insert the outbound request so we can match it to responses.
                 self.cache.insert_outbound_block_request(peer_ip, request);
-                // Send the event to the peer and update the outbound event cache, use the general rate limit.
-                send!(self, insert_outbound_event, CACHE_EVENTS_INTERVAL, max_cache_events)
+                self.cache.insert_outbound_event(peer_ip, CACHE_EVENTS_INTERVAL);
+                self.send_inner(peer_ip, event)
             }
             _ => {
-                // Send the event to the peer, use the general rate limit.
-                send!(self, insert_outbound_event, CACHE_EVENTS_INTERVAL, max_cache_events)
+                self.wait_until_below_rate_limit(
+                    || self.cache.num_outbound_events(peer_ip, CACHE_EVENTS_INTERVAL),
+                    self.max_cache_events(),
+                )
+                .await;
+                self.cache.insert_outbound_event(peer_ip, CACHE_EVENTS_INTERVAL);
+                self.send_inner(peer_ip, event)
             }
         }
     }
@@ -1679,12 +1673,56 @@ impl<N: Network> Gateway<N> {
 }
 
 #[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::helpers::Storage;
+
+    use snarkos_account::Account;
+    use snarkos_node_bft_ledger_service::MockLedgerService;
+    use snarkos_node_bft_storage_service::BFTMemoryService;
+    use snarkos_utilities::NodeDataDir;
+    use snarkvm::{
+        ledger::committee::test_helpers::sample_committee_and_keys_for_round, prelude::MainnetV0, utilities::TestRng,
+    };
+
+    use std::{sync::Arc, time::Duration};
+
+    type CurrentNetwork = MainnetV0;
+
+    fn sample_gateway() -> Gateway<CurrentNetwork> {
+        let rng = &mut TestRng::default();
+        let (committee, private_keys) = sample_committee_and_keys_for_round(0, 4, rng);
+
+        let account = Account::try_from(private_keys[0].clone()).unwrap();
+        let ledger: Arc<dyn LedgerService<CurrentNetwork>> = Arc::new(MockLedgerService::new(committee));
+        let storage = Storage::new(ledger.clone(), Arc::new(BFTMemoryService::new()), 10);
+
+        Gateway::new(account, storage, ledger, None, &[], false, NodeDataDir::new_test(None), None).unwrap()
+    }
+
+    #[tokio::test]
+    async fn test_wait_until_below_rate_limit_does_not_self_increment() {
+        let gateway = sample_gateway();
+        let peer_ip: SocketAddr = "127.0.0.1:5000".parse().unwrap();
+
+        // Saturate the peer for the current second.
+        gateway.cache.insert_outbound_event(peer_ip, 0);
+
+        let wait_result = tokio::time::timeout(
+            Duration::from_millis(1500),
+            gateway.wait_until_below_rate_limit(|| gateway.cache.num_outbound_events(peer_ip, 0), 1),
+        )
+        .await;
+
+        assert_eq!(wait_result, Ok(()));
+        assert_eq!(gateway.cache.num_outbound_events(peer_ip, 0), 0);
+    }
+}
+
+#[cfg(test)]
 mod prop_tests {
     use crate::{
-        Gateway,
-        MAX_WORKERS,
-        MEMORY_POOL_PORT,
-        Worker,
+        Gateway, MAX_WORKERS, MEMORY_POOL_PORT, Worker,
         gateway::prop_tests::GatewayAddress::{Dev, Prod},
         helpers::{Storage, init_primary_channels, init_worker_channels},
     };
