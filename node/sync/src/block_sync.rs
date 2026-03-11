@@ -412,48 +412,17 @@ impl<N: Network> BlockSync<N> {
         let message = C::prepare_block_request(start_height, end_height);
 
         // Send the message to the peers.
-        let mut tasks = Vec::with_capacity(sync_ips.len());
         for sync_ip in sync_ips {
-            let sender = communication.send(sync_ip, message.clone()).await;
-            let task = tokio::spawn(async move {
-                // Ensure the request is sent successfully.
-                match sender {
-                    Some(sender) => {
-                        if let Err(err) = sender.await {
-                            warn!("Failed to send block request to peer '{sync_ip}': {err}");
-                            false
-                        } else {
-                            true
-                        }
-                    }
-                    None => {
-                        warn!("Failed to send block request to peer '{sync_ip}': no such peer");
-                        false
-                    }
-                }
-            });
-
-            tasks.push(task);
-        }
-
-        // Wait for all sends to finish at the same time.
-        for result in futures::future::join_all(tasks).await {
-            let success = match result {
-                Ok(success) => success,
-                Err(err) => {
-                    error!("tokio join error: {err}");
-                    false
-                }
-            };
-
-            // If sending fails for any peer, remove the block request from the sync pool.
-            if !success {
+            // We only need to know that the request was queued successfully.
+            // If a peer never receives the message, the existing block request timeout logic
+            // will clean up and re-issue the request without stalling the sync loop.
+            if communication.send(sync_ip, message.clone()).await.is_none() {
+                warn!("Failed to send block request to peer '{sync_ip}': no such peer");
                 // Remove the entire block request from the sync pool.
                 let mut requests = self.requests.write();
                 for height in start_height..end_height {
                     requests.remove(&height);
                 }
-                // Break out of the loop.
                 return false;
             }
         }
@@ -1402,6 +1371,7 @@ mod tests {
 
     use snarkos_node_bft_ledger_service::MockLedgerService;
     use snarkos_node_network::{NodeType, Peer, Resolver};
+    use snarkos_node_sync_communication_service::CommunicationService;
     use snarkos_node_tcp::{P2P, Tcp};
     use snarkvm::{
         ledger::committee::Committee,
@@ -1414,7 +1384,11 @@ mod tests {
     #[cfg(not(feature = "locktick"))]
     use parking_lot::RwLock;
     use rand::Rng;
-    use std::net::{IpAddr, Ipv4Addr};
+    use std::{
+        io,
+        net::{IpAddr, Ipv4Addr},
+    };
+    use tokio::sync::oneshot;
 
     type CurrentNetwork = snarkvm::prelude::MainnetV0;
 
@@ -1456,6 +1430,24 @@ mod tests {
 
         fn ip_ban_peer(&self, listener_addr: SocketAddr, _reason: Option<&str>) {
             self.peers_to_ban.write().push(listener_addr);
+        }
+    }
+
+    #[derive(Default)]
+    struct PendingDeliveryCommunicationService {
+        pending_senders: RwLock<Vec<oneshot::Sender<io::Result<()>>>>,
+    }
+
+    #[async_trait::async_trait]
+    impl CommunicationService for PendingDeliveryCommunicationService {
+        type Message = ();
+
+        fn prepare_block_request(_start: u32, _end: u32) -> Self::Message {}
+
+        async fn send(&self, _peer_ip: SocketAddr, _message: Self::Message) -> Option<oneshot::Receiver<io::Result<()>>> {
+            let (sender, receiver) = oneshot::channel();
+            self.pending_senders.write().push(sender);
+            Some(receiver)
         }
     }
 
@@ -2075,5 +2067,25 @@ mod tests {
         let mut iter = new_sync_ips.iter();
         assert_ne!(iter.next().unwrap().0, &peer_ip1);
         assert_ne!(iter.next().unwrap().0, &peer_ip1);
+    }
+
+    #[tokio::test]
+    async fn test_send_block_requests_only_waits_for_queueing() {
+        let sync = sample_sync_at_height(0);
+        let peer_ip = sample_peer_ip(1);
+        let communication = PendingDeliveryCommunicationService::default();
+
+        sync.update_peer_locators(peer_ip, &sample_block_locators(1)).unwrap();
+
+        let (requests, sync_peers) = sync.prepare_block_requests();
+        assert_eq!(requests.len(), 1);
+
+        let send_result =
+            tokio::time::timeout(Duration::from_millis(100), sync.send_block_requests(&communication, &sync_peers, &requests))
+                .await;
+
+        assert_eq!(send_result, Ok(true));
+        assert_eq!(communication.pending_senders.read().len(), 1);
+        assert_eq!(sync.requests.read().len(), 1);
     }
 }

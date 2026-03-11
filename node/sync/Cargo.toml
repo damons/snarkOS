@@ -92,6 +92,9 @@ workspace = true
 workspace = true
 features = [ "test" ]
 
+[dev-dependencies.async-trait]
+workspace = true
+
 [dev-dependencies.snarkos-node-sync-locators]
 workspace = true
 features = [ "test" ]

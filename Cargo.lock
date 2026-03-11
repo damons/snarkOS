@@ -4802,6 +4802,7 @@ name = "snarkos-node-sync"
 version = "4.5.0"
 dependencies = [
  "anyhow",
+ "async-trait",
  "futures",
  "indexmap 2.13.0",
  "itertools",
