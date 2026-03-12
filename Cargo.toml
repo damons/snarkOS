@@ -48,7 +48,7 @@ default-features = false
 [workspace.dependencies.snarkvm]
 #path = "../snarkVM"
 git = "https://github.com/damons/snarkVM.git"
-rev = "28e7b37d796cce5f46e0b85e9314f9cd3460d0bf"
+rev = "9bf8206f338041291cd1fa77d510651063d7372e"
 #version = "=4.5.0"
 default-features = false
 
